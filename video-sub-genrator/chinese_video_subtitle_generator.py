@@ -136,6 +136,8 @@ YTDLP_AUDIO_FORMAT   = "bestaudio/best"
 YTDLP_VIDEO_FORMAT   = "bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best"
 YTDLP_AUDIO_CODEC    = "wav"
 YTDLP_AUDIO_QUALITY  = "0"        # highest
+# Player clients tried in order — helps bypass some YouTube bot checks
+YTDLP_PLAYER_CLIENTS = ["tv_downgraded", "web", "android_vr", "mweb"]
 
 # Filename sanitisation regex – keep alphanumeric, spaces, dashes, underscores
 _SAFE_CHAR_RE = re.compile(r"[^\w\s\-]", re.UNICODE)
@@ -206,6 +208,66 @@ class JobResult:
     elapsed    : float      = 0.0   # wall-clock seconds
     success    : bool       = False
     error      : str        = ""
+
+
+class _QuietYtdlpLogger:
+    """Suppress yt-dlp's own stderr noise; we log errors ourselves."""
+
+    def debug(self, msg):
+        log.debug(msg)
+
+    def info(self, msg):
+        log.debug(msg)
+
+    def warning(self, msg):
+        log.debug(msg)
+
+    def error(self, msg):
+        log.debug(msg)
+
+
+@dataclass
+class YtdlpConfig:
+    """Shared yt-dlp settings for metadata, audio, and video downloads."""
+    cookies             : Optional[str] = None   # path to cookies.txt
+    cookies_from_browser: Optional[str] = None   # e.g. chrome, firefox
+    proxy               : Optional[str] = None   # e.g. socks5://127.0.0.1:1080
+
+    def base_opts(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Build common yt-dlp options with anti-bot mitigations."""
+        opts: Dict[str, Any] = {
+            "quiet"           : True,
+            "no_warnings"     : True,
+            "force_ipv4"      : True,
+            "logger"          : _QuietYtdlpLogger(),
+            "remote_components": {"ejs": ["github"]},
+            "extractor_args"  : {
+                "youtube": {"player_client": YTDLP_PLAYER_CLIENTS},
+            },
+            "retries"         : 3,
+            "fragment_retries": 3,
+        }
+
+        node = shutil.which("node")
+        if node:
+            opts["js_runtimes"] = {"node": {"path": node}}
+
+        if self.cookies:
+            opts["cookiefile"] = self.cookies
+        if self.cookies_from_browser:
+            opts["cookiesfrombrowser"] = self._parse_browser_spec(self.cookies_from_browser)
+        if self.proxy:
+            opts["proxy"] = self.proxy
+
+        if extra:
+            opts.update(extra)
+        return opts
+
+    @staticmethod
+    def _parse_browser_spec(spec: str) -> Tuple[Any, ...]:
+        """Parse 'chrome' or 'firefox:default' into yt-dlp cookiesfrombrowser tuple."""
+        parts = [p.strip() for p in spec.split(":") if p.strip()]
+        return tuple(parts) if parts else (spec,)
 
 
 # =============================================================================
@@ -297,20 +359,81 @@ class ProgressLogger:
             log.info(f"    ✔  Download complete → {d.get('filename', '')}")
 
 
-def get_video_metadata(url: str) -> Dict[str, Any]:
+def _is_youtube_bot_error(exc: Exception) -> bool:
+    """Return True if the exception looks like YouTube bot / login blocking."""
+    msg = str(exc).lower()
+    return any(
+        phrase in msg
+        for phrase in (
+            "sign in to confirm",
+            "not a bot",
+            "login_required",
+            "cookies",
+        )
+    )
+
+
+def _youtube_bot_help(vps_hint: bool = False) -> str:
+    lines = [
+        "YouTube blocked this request (bot / login check).",
+        "",
+    ]
+    if vps_hint or _looks_like_vps():
+        lines.extend([
+            ">>> VPS / cloud server detected — you MUST upload cookies from your PC:",
+            "  1. On your PC: install 'Get cookies.txt LOCALLY' browser extension",
+            "  2. Log into YouTube, go to https://www.youtube.com, export cookies.txt",
+            "  3. Upload to VPS:  scp cookies.txt root@YOUR_VPS:~/Desktop/video-sub-genrator/",
+            "  4. Run:  python chinese_video_subtitle_generator.py --cookies cookies.txt URL",
+            "",
+            "  (--cookies-from-browser does NOT work on a VPS — no browser there)",
+            "",
+        ])
+    else:
+        lines.extend([
+            "Try one of:",
+            "  1. Export browser cookies while logged into YouTube, then pass:",
+            "       --cookies /path/to/cookies.txt",
+            "  2. Read cookies directly from your browser (local PC only):",
+            "       --cookies-from-browser chrome",
+            "  3. Use a residential IP / disable VPN if on a datacenter server.",
+            "",
+        ])
+    lines.append(
+        "See: https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies"
+    )
+    return "\n".join(lines)
+
+
+def _looks_like_vps() -> bool:
+    """Heuristic: likely running on a cloud/VPS host without a desktop browser."""
+    if os.environ.get("SSH_CONNECTION") or os.environ.get("SSH_CLIENT"):
+        return True
+    if not shutil.which("chrome") and not shutil.which("google-chrome"):
+        if Path("/.dockerenv").exists() or os.environ.get("container"):
+            return True
+    return False
+
+
+class YouTubeAccessError(RuntimeError):
+    """YouTube blocked download — cookies or different IP required."""
+
+
+def get_video_metadata(url: str, ytdlp_cfg: YtdlpConfig) -> Dict[str, Any]:
     """
     Fetch video metadata from YouTube without downloading.
     Returns a dict with keys: title, duration, uploader, upload_date, view_count.
     """
     import yt_dlp
 
-    ydl_opts = {
-        "quiet"      : True,
-        "no_warnings": True,
-        "skip_download": True,
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(url, download=False)
+    ydl_opts = ytdlp_cfg.base_opts({"skip_download": True})
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except Exception as exc:
+        if _is_youtube_bot_error(exc):
+            raise YouTubeAccessError(_youtube_bot_help()) from exc
+        raise
 
     return {
         "title"       : info.get("title", "unknown_video"),
@@ -335,6 +458,7 @@ def download_audio(
     url        : str,
     output_dir : Path,
     safe_title : str,
+    ytdlp_cfg  : YtdlpConfig,
 ) -> Path:
     """
     Download best-quality audio from *url* using yt-dlp and return the
@@ -345,11 +469,9 @@ def download_audio(
     out_template = str(output_dir / f"{safe_title}.%(ext)s")
     progress_hook = ProgressLogger()
 
-    ydl_opts: Dict[str, Any] = {
-        "format"       : YTDLP_AUDIO_FORMAT,
-        "outtmpl"      : out_template,
-        "quiet"        : True,
-        "no_warnings"  : True,
+    ydl_opts = ytdlp_cfg.base_opts({
+        "format"        : YTDLP_AUDIO_FORMAT,
+        "outtmpl"       : out_template,
         "progress_hooks": [progress_hook],
         "postprocessors": [
             {
@@ -358,13 +480,17 @@ def download_audio(
                 "preferredquality": YTDLP_AUDIO_QUALITY,
             }
         ],
-        # Ensure we re-download even if a partial file exists
-        "overwrites"   : True,
-    }
+        "overwrites"    : True,
+    })
 
     log.info(f"  📥  Downloading audio …")
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        if _is_youtube_bot_error(exc):
+            raise YouTubeAccessError(_youtube_bot_help()) from exc
+        raise
 
     # yt-dlp names the file after the template + extension
     wav_path = output_dir / f"{safe_title}.wav"
@@ -387,6 +513,7 @@ def download_video(
     url        : str,
     output_dir : Path,
     safe_title : str,
+    ytdlp_cfg  : YtdlpConfig,
 ) -> Optional[Path]:
     """
     Download the full video (best quality MP4) alongside the SRT.
@@ -397,19 +524,22 @@ def download_video(
     out_template = str(output_dir / f"{safe_title}.%(ext)s")
     progress_hook = ProgressLogger()
 
-    ydl_opts: Dict[str, Any] = {
-        "format"       : YTDLP_VIDEO_FORMAT,
-        "outtmpl"      : out_template,
-        "quiet"        : True,
-        "no_warnings"  : True,
-        "progress_hooks": [progress_hook],
-        "overwrites"   : True,
+    ydl_opts = ytdlp_cfg.base_opts({
+        "format"             : YTDLP_VIDEO_FORMAT,
+        "outtmpl"            : out_template,
+        "progress_hooks"     : [progress_hook],
+        "overwrites"         : True,
         "merge_output_format": "mp4",
-    }
+    })
 
     log.info(f"  🎬  Downloading video …")
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        ydl.download([url])
+    try:
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            ydl.download([url])
+    except Exception as exc:
+        if _is_youtube_bot_error(exc):
+            raise YouTubeAccessError(_youtube_bot_help()) from exc
+        raise
 
     candidates = list(output_dir.glob(f"{safe_title}*.mp4"))
     if candidates:
@@ -510,13 +640,14 @@ def transcribe_and_translate(
     )
 
     log.info(f"  🔍  Starting Whisper transcription+translation …")
+    lang_arg = None if source_lang == "auto" else source_lang
     log.info(f"       task=translate | source_language={source_lang} | fp16={use_fp16}")
 
     t_start = time.time()
 
     result = model.transcribe(
         str(audio_path),
-        language        = source_lang,   # hint: Chinese
+        language        = lang_arg,      # None = auto-detect when source_lang is "auto"
         task            = "translate",   # → produce English output
         verbose         = verbose,
         fp16            = use_fp16,
@@ -734,6 +865,7 @@ def process_one_url(
     url            : str,
     model          : Any,
     output_dir     : Path,
+    ytdlp_cfg      : YtdlpConfig,
     source_lang    : str  = "zh",
     download_video : bool = False,
     keep_audio     : bool = False,
@@ -756,7 +888,7 @@ def process_one_url(
         log.info(_c(f"🎯  Processing: {url}", Fore.CYAN if COLOR else ""))
         log.info("  📡  Fetching video metadata …")
 
-        meta       = get_video_metadata(url)
+        meta       = get_video_metadata(url, ytdlp_cfg)
         title      = meta["title"]
         duration   = meta["duration"]
         safe_title = sanitise_filename(title)
@@ -783,7 +915,7 @@ def process_one_url(
 
         try:
             # ── Download audio ────────────────────────────────────────────────
-            audio_raw = download_audio(url, tmp_dir, safe_title)
+            audio_raw = download_audio(url, tmp_dir, safe_title, ytdlp_cfg)
 
             # ── Normalise audio ───────────────────────────────────────────────
             audio_norm = normalise_audio(audio_raw, tmp_dir)
@@ -828,7 +960,7 @@ def process_one_url(
         # ── Optionally download video ─────────────────────────────────────────
         if download_video:
             log.info(separator)
-            vid_path = download_video(url, output_dir, safe_title)
+            vid_path = download_video(url, output_dir, safe_title, ytdlp_cfg)
             if vid_path:
                 job.video_path = str(vid_path)
 
@@ -847,14 +979,142 @@ def process_one_url(
     return job
 
 
+def process_local_audio(
+    audio_path     : Path,
+    model          : Any,
+    output_dir     : Path,
+    source_lang    : str  = "zh",
+    title          : Optional[str] = None,
+    verbose_whisper: bool = False,
+    write_json_meta: bool = True,
+) -> JobResult:
+    """
+    Generate SRT from a local audio/video file (skip YouTube download).
+    Useful for testing or processing already-downloaded media.
+    """
+    job = JobResult(url=str(audio_path))
+    t0  = time.time()
+
+    separator = _c("─" * 70, Fore.CYAN if COLOR else "")
+
+    try:
+        if not audio_path.exists():
+            raise FileNotFoundError(f"Local audio file not found: {audio_path}")
+
+        safe_title = sanitise_filename(title or audio_path.stem)
+        job.title  = title or audio_path.stem
+
+        log.info(separator)
+        log.info(_c(f"🎯  Processing local file: {audio_path}", Fore.CYAN if COLOR else ""))
+
+        srt_path = output_dir / f"{safe_title}.en.srt"
+        tmp_dir  = Path(tempfile.mkdtemp(prefix="srt_gen_"))
+
+        try:
+            audio_norm = normalise_audio(audio_path, tmp_dir)
+            result = transcribe_and_translate(
+                model       = model,
+                audio_path  = audio_norm,
+                source_lang = source_lang,
+                verbose     = verbose_whisper,
+            )
+
+            raw_segs = result.get("segments", [])
+            if not raw_segs:
+                raise ValueError("Whisper returned zero segments — the audio may be silent or corrupt.")
+
+            subtitle_segs = process_segments(raw_segs)
+            meta = {
+                "title"       : job.title,
+                "duration"    : subtitle_segs[-1].end if subtitle_segs else 0.0,
+                "webpage_url" : str(audio_path),
+            }
+
+            output_dir.mkdir(parents=True, exist_ok=True)
+            write_srt_file(subtitle_segs, srt_path, meta=meta)
+
+            if write_json_meta:
+                json_path = output_dir / f"{safe_title}.meta.json"
+                write_metadata_json(meta, subtitle_segs, json_path)
+
+            job.srt_path = str(srt_path)
+            job.segments = len(subtitle_segs)
+            job.duration = meta["duration"]
+            job.success  = True
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
+    except KeyboardInterrupt:
+        log.warning("  ⚠️  Interrupted by user.")
+        job.error = "KeyboardInterrupt"
+    except Exception as exc:
+        job.error   = str(exc)
+        job.success = False
+        log.error(_c(f"  ❌  FAILED: {exc}", Fore.RED if COLOR else ""))
+        log.debug(traceback.format_exc())
+
+    job.elapsed = time.time() - t0
+    return job
+
+
 # =============================================================================
 #  BATCH PROCESSING ORCHESTRATOR
 # =============================================================================
+
+def preflight_youtube_access(
+    urls       : List[str],
+    ytdlp_cfg  : YtdlpConfig,
+    skip_existing: bool = False,
+    output_dir : Path = Path("./subtitles_output"),
+) -> None:
+    """
+    Verify YouTube is reachable before loading the heavy Whisper model.
+    Raises RuntimeError with actionable help if blocked.
+    """
+    if not urls:
+        return
+
+    if not ytdlp_cfg.cookies and not ytdlp_cfg.cookies_from_browser:
+        log.warning(
+            _c(
+                "  ⚠️  No --cookies or --cookies-from-browser provided. "
+                "YouTube often blocks VPS/cloud IPs without login cookies.",
+                Fore.YELLOW if COLOR else "",
+            )
+        )
+
+    # Pick first URL that isn't skipped
+    test_url = urls[0]
+    for url in urls:
+        if skip_existing:
+            try:
+                meta = get_video_metadata(url, ytdlp_cfg)
+                safe = sanitise_filename(meta["title"])
+                if not (output_dir / f"{safe}.en.srt").exists():
+                    test_url = url
+                    break
+            except Exception:
+                test_url = url
+                break
+        else:
+            break
+
+    log.info("  🔎  Pre-flight: checking YouTube access …")
+    try:
+        get_video_metadata(test_url, ytdlp_cfg)
+    except YouTubeAccessError as exc:
+        log.error(_c(f"  ❌  YouTube pre-flight failed.", Fore.RED if COLOR else ""))
+        for line in str(exc).splitlines():
+            log.error(f"     {line}")
+        raise
+    log.info(_c("  ✅  YouTube access OK — loading Whisper model …", Fore.GREEN if COLOR else ""))
+
 
 def process_batch(
     urls           : List[str],
     model_name     : str,
     output_dir     : Path,
+    ytdlp_cfg      : YtdlpConfig,
     source_lang    : str  = "zh",
     download_video : bool = False,
     keep_audio     : bool = False,
@@ -877,7 +1137,20 @@ def process_batch(
     log.info(f"  Output dir   : {output_dir}")
     log.info(f"  Source lang  : {source_lang}")
 
-    # Load model once
+    # Check YouTube before downloading the 1+ GB Whisper model
+    try:
+        preflight_youtube_access(
+            urls          = urls,
+            ytdlp_cfg     = ytdlp_cfg,
+            skip_existing = skip_existing,
+            output_dir    = output_dir,
+        )
+    except YouTubeAccessError as exc:
+        for url in urls:
+            results.append(JobResult(url=url, success=False, error=str(exc)))
+        return results
+
+    # Load model once (after YouTube pre-flight passes)
     model = load_whisper_model(model_name)
 
     for i, url in enumerate(urls, 1):
@@ -886,6 +1159,7 @@ def process_batch(
             url             = url,
             model           = model,
             output_dir      = output_dir,
+            ytdlp_cfg       = ytdlp_cfg,
             source_lang     = source_lang,
             download_video  = download_video,
             keep_audio      = keep_audio,
@@ -977,6 +1251,34 @@ def build_argument_parser() -> argparse.ArgumentParser:
         metavar = "FILE",
         help    = "Path to a text file with one YouTube URL per line.",
     )
+    inp.add_argument(
+        "--local-audio",
+        metavar = "FILE",
+        help    = "Process a local audio/video file instead of downloading from YouTube.",
+    )
+    inp.add_argument(
+        "--local-title",
+        metavar = "TITLE",
+        help    = "Custom title for --local-audio output filenames.",
+    )
+
+    # YouTube / yt-dlp group
+    yt = parser.add_argument_group("YouTube download options")
+    yt.add_argument(
+        "--cookies",
+        metavar = "FILE",
+        help    = "Path to a Netscape cookies.txt exported while logged into YouTube.",
+    )
+    yt.add_argument(
+        "--cookies-from-browser",
+        metavar = "BROWSER",
+        help    = "Read cookies from a browser (e.g. chrome, firefox, edge).",
+    )
+    yt.add_argument(
+        "--proxy",
+        metavar = "URL",
+        help    = "Proxy for yt-dlp (e.g. socks5://127.0.0.1:1080).",
+    )
 
     # Model group
     mdl = parser.add_argument_group("Whisper model options")
@@ -1067,6 +1369,10 @@ def main() -> int:
     # ── Collect URLs ──────────────────────────────────────────────────────────
     urls: List[str] = list(args.urls)
 
+    if args.local_audio and (urls or args.url_file):
+        log.error("--local-audio cannot be combined with URL inputs.")
+        return 1
+
     if args.url_file:
         url_file = Path(args.url_file)
         if not url_file.exists():
@@ -1078,10 +1384,10 @@ def main() -> int:
                 if line and not line.startswith("#"):
                     urls.append(line)
 
-    if not urls:
+    if not urls and not args.local_audio:
         log.error(
             _c(
-                "❌  No URLs provided. Pass URLs as arguments or use --url-file.",
+                "❌  No URLs provided. Pass URLs as arguments, use --url-file, or --local-audio.",
                 Fore.RED if COLOR else "",
             )
         )
@@ -1101,21 +1407,52 @@ def main() -> int:
         log.error(_c("❌  Missing dependencies — please install them and retry.", Fore.RED if COLOR else ""))
         return 2
 
+    if args.cookies and not Path(args.cookies).exists():
+        log.error(f"Cookies file not found: {args.cookies}")
+        return 1
+
     # ── Run batch ─────────────────────────────────────────────────────────────
     output_dir = Path(args.output_dir).resolve()
+    ytdlp_cfg  = YtdlpConfig(
+        cookies              = args.cookies,
+        cookies_from_browser = args.cookies_from_browser,
+        proxy                = args.proxy,
+    )
 
     try:
-        results = process_batch(
-            urls            = unique_urls,
-            model_name      = args.model,
-            output_dir      = output_dir,
-            source_lang     = args.source_lang,
-            download_video  = args.download_video,
-            keep_audio      = args.keep_audio,
-            skip_existing   = args.skip_existing,
-            verbose_whisper = args.verbose,
-            write_json_meta = not args.no_json,
-        )
+        if args.local_audio:
+            local_path = Path(args.local_audio).resolve()
+            log.info(_c("=" * 70, Fore.YELLOW if COLOR else ""))
+            log.info(_c(f"  Chinese YouTube → English SRT Generator  v{__version__}", Fore.YELLOW if COLOR else ""))
+            log.info(_c("=" * 70, Fore.YELLOW if COLOR else ""))
+            log.info(f"  Mode         : local audio")
+            log.info(f"  Whisper model: {args.model}")
+            log.info(f"  Output dir   : {output_dir}")
+            model = load_whisper_model(args.model)
+            results = [
+                process_local_audio(
+                    audio_path      = local_path,
+                    model           = model,
+                    output_dir      = output_dir,
+                    source_lang     = args.source_lang,
+                    title           = args.local_title,
+                    verbose_whisper = args.verbose,
+                    write_json_meta = not args.no_json,
+                )
+            ]
+        else:
+            results = process_batch(
+                urls            = unique_urls,
+                model_name      = args.model,
+                output_dir      = output_dir,
+                ytdlp_cfg       = ytdlp_cfg,
+                source_lang     = args.source_lang,
+                download_video  = args.download_video,
+                keep_audio      = args.keep_audio,
+                skip_existing   = args.skip_existing,
+                verbose_whisper = args.verbose,
+                write_json_meta = not args.no_json,
+            )
     except KeyboardInterrupt:
         log.warning("\n⚠️  Batch interrupted by user. Exiting.")
         return 130

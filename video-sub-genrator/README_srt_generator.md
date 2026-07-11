@@ -1,36 +1,107 @@
-# 🎬 Chinese YouTube → English SRT Subtitle Generator
+# Chinese YouTube → English SRT Subtitle Generator
 
-> **Enterprise-grade Python 3 script** that downloads Chinese YouTube videos,
-> transcribes them with OpenAI Whisper AI, and produces professional `.srt`
-> subtitle files in English — **100% offline, no API key required.**
+A Python 3 script that downloads Chinese YouTube videos, transcribes the speech with **OpenAI Whisper** (running locally), translates it to English, and writes a professional `.srt` subtitle file.
+
+**No API key required.** Everything runs on your machine.
 
 ---
 
-## ✨ Features
+## Table of Contents
 
-| Feature | Detail |
+- [What It Does](#what-it-does)
+- [Project Files](#project-files)
+- [Requirements](#requirements)
+- [Installation](#installation)
+- [Quick Start](#quick-start)
+- [Step-by-Step Usage Guide](#step-by-step-usage-guide)
+- [All Command-Line Options](#all-command-line-options)
+- [Common Workflows](#common-workflows)
+- [YouTube Login / Bot Check Fix](#youtube-login--bot-check-fix)
+- [Whisper Model Guide](#whisper-model-guide)
+- [GPU Acceleration (Optional)](#gpu-acceleration-optional)
+- [Output Files](#output-files)
+- [How to Watch with Subtitles](#how-to-watch-with-subtitles)
+- [How It Works (Pipeline)](#how-it-works-pipeline)
+- [Troubleshooting](#troubleshooting)
+- [License](#license)
+
+---
+
+## What It Does
+
+Given a YouTube URL (or a local audio/video file), the script:
+
+1. **Downloads** the best-quality audio stream via `yt-dlp` (or reads a local file)
+2. **Normalises** the audio to 16 kHz mono WAV using FFmpeg (Whisper's preferred format)
+3. **Transcribes + translates** Chinese speech to English using Whisper (`task="translate"`)
+4. **Post-processes** segments (merges short blocks, fixes timestamps, wraps long lines)
+5. **Writes** a UTF-8 `.srt` subtitle file to `./subtitles_output/`
+
+Optionally it can also download the full MP4 video, keep the extracted audio, and save metadata as JSON.
+
+---
+
+## Project Files
+
+| File | Purpose |
 |---|---|
-| **No API key** | Uses OpenAI Whisper locally — completely free |
-| **One-step pipeline** | Download → Extract audio → Translate → Write SRT |
-| **GPU acceleration** | Automatically uses NVIDIA CUDA if available |
-| **Batch processing** | Process dozens of URLs from a text file |
-| **Professional SRT** | Proper timestamps, text wrapping, merged micro-segments |
-| **Skip duplicates** | `--skip-existing` flag skips already-processed videos |
-| **Companion JSON** | Saves video metadata alongside each SRT |
-| **Coloured logging** | Clean, readable terminal output with progress |
-| **Error resilient** | One failure doesn't stop the whole batch |
+| `chinese_video_subtitle_generator.py` | Main script — run this |
+| `requirements_srt_generator.txt` | Python package dependencies |
+| `README_srt_generator.md` | This documentation |
+| `subtitles_output/` | Default output folder (created automatically) |
 
 ---
 
-## 🚀 Quick Start
+## Requirements
 
-### 1 — Install Python dependencies
+| Requirement | Notes |
+|---|---|
+| **Python 3.8+** | Python 3.10+ recommended |
+| **FFmpeg** | System binary — not installable via pip |
+| **Internet** | Needed to download YouTube audio (unless using `--local-audio`) |
+| **~5 GB RAM** | For the default `medium` Whisper model |
+| **NVIDIA GPU** | Optional — makes transcription much faster |
+
+**Python packages** (installed via pip):
+
+- `yt-dlp` — YouTube downloader
+- `openai-whisper` — local speech-to-text + translation
+- `torch` — PyTorch (Whisper backend)
+- `tqdm`, `colorama` — progress bars and coloured output
+- `bgutil-ytdlp-pot-provider` — optional, helps with YouTube bot checks
+
+---
+
+## Installation
+
+### 1. Clone or download the project
+
+```bash
+cd video-sub-genrator
+```
+
+### 2. Create a virtual environment (recommended)
+
+```bash
+# Linux / macOS
+python3 -m venv .venv
+source .venv/bin/activate
+
+# Windows (Command Prompt)
+python -m venv .venv
+.venv\Scripts\activate
+
+# Windows (PowerShell)
+.venv\Scripts\Activate.ps1
+```
+
+### 3. Install Python dependencies
 
 ```bash
 pip install -r requirements_srt_generator.txt
 ```
 
-### 2 — Install FFmpeg (system package)
+### 4. Install FFmpeg
 
 ```bash
 # Ubuntu / Debian
@@ -39,101 +110,410 @@ sudo apt update && sudo apt install ffmpeg
 # macOS (Homebrew)
 brew install ffmpeg
 
-# Windows — download from https://ffmpeg.org/download.html
-# and add the bin/ folder to your system PATH
+# Windows
+# Download from https://ffmpeg.org/download.html
+# Extract and add the bin/ folder to your system PATH
 ```
 
-### 3 — Run it!
+### 5. Verify installation
 
 ```bash
-# Single video
-python chinese_video_subtitle_generator.py https://www.youtube.com/watch?v=YOUR_VIDEO_ID
-
-# The SRT file will be saved to:  ./subtitles_output/Video_Title.en.srt
+python chinese_video_subtitle_generator.py --version
+ffmpeg -version
 ```
+
+You should see `chinese_video_subtitle_generator 2.0.0` and FFmpeg version info.
 
 ---
 
-## 📖 All Usage Examples
+## Quick Start
 
 ```bash
-# ── Basic ───────────────────────────────────────────────────────────────────
+# Activate venv if not already active
+source .venv/bin/activate
 
-# Single URL (medium model — best balance of speed and accuracy)
-python chinese_video_subtitle_generator.py https://youtu.be/XXXX
+# Generate English subtitles for one YouTube video
+python chinese_video_subtitle_generator.py \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
 
-# Multiple URLs at once
-python chinese_video_subtitle_generator.py URL1 URL2 URL3
+**Output:** `./subtitles_output/Video_Title.en.srt`
 
-# ── Model selection ─────────────────────────────────────────────────────────
+If YouTube shows a bot/login error, see [YouTube Login / Bot Check Fix](#youtube-login--bot-check-fix).
 
-# Faster but less accurate (good for testing)
-python chinese_video_subtitle_generator.py --model small URL
+---
 
-# Best accuracy (requires ~10 GB RAM or 8 GB VRAM)
-python chinese_video_subtitle_generator.py --model large-v3 URL
+## Step-by-Step Usage Guide
 
-# ── Batch processing ────────────────────────────────────────────────────────
+### Example 1 — Single video (default settings)
 
-# Read URLs from a text file (one URL per line, # = comment)
-python chinese_video_subtitle_generator.py --url-file my_videos.txt
+```bash
+python chinese_video_subtitle_generator.py \
+  "https://www.youtube.com/watch?v=2KH0Cba5IVw"
+```
 
-# Skip URLs already processed
-python chinese_video_subtitle_generator.py --skip-existing --url-file my_videos.txt
+- Uses the `medium` Whisper model (good balance of speed and accuracy)
+- Saves subtitles to `./subtitles_output/`
+- Detects Chinese (`zh`) as the source language
 
-# ── Output control ──────────────────────────────────────────────────────────
+### Example 2 — Download video + subtitles together
 
-# Custom output directory
-python chinese_video_subtitle_generator.py --output-dir /home/user/subs URL
+```bash
+python chinese_video_subtitle_generator.py \
+  --download-video \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=2KH0Cba5IVw"
+```
 
-# Also download the full MP4 video
-python chinese_video_subtitle_generator.py --download-video URL
+Produces both:
+- `Video_Title.en.srt` — English subtitles
+- `Video_Title.mp4` — full video file
 
-# Keep the extracted audio WAV file
-python chinese_video_subtitle_generator.py --keep-audio URL
+### Example 3 — Process a local file (no YouTube needed)
 
-# Don't write .meta.json companion files
-python chinese_video_subtitle_generator.py --no-json URL
+If you already have the video or audio on disk:
 
-# ── Logging ─────────────────────────────────────────────────────────────────
+```bash
+python chinese_video_subtitle_generator.py \
+  --local-audio /path/to/my_video.mp4 \
+  --local-title My_Video \
+  --model medium
+```
 
-# Verbose / debug mode (shows Whisper decode stream)
-python chinese_video_subtitle_generator.py --verbose URL
+Supported formats: any audio/video FFmpeg can read (`.mp3`, `.mp4`, `.mkv`, `.wav`, etc.)
 
-# Write full log to a file
-python chinese_video_subtitle_generator.py --log-file run.log URL
+### Example 4 — Batch process many videos
+
+Create a text file `urls.txt`:
+
+```text
+# Chinese lesson videos — one URL per line
+https://www.youtube.com/watch?v=VIDEO_ID_1
+https://www.youtube.com/watch?v=VIDEO_ID_2
+https://youtu.be/VIDEO_ID_3
+```
+
+Run:
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --url-file urls.txt \
+  --cookies-from-browser chrome \
+  --skip-existing \
+  --output-dir ./my_subtitles
+```
+
+- `--skip-existing` skips videos that already have an `.srt` in the output folder
+- Useful for resuming interrupted batch jobs
+
+### Example 5 — Fast test run (small model)
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --model tiny \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+Good for checking that everything works before running a long job with `medium` or `large-v3`.
+
+---
+
+## All Command-Line Options
+
+Run `python chinese_video_subtitle_generator.py --help` for the full list.
+
+### Input
+
+| Option | Short | Default | Description |
+|---|---|---|---|
+| `URL` | — | — | One or more YouTube URLs (positional arguments) |
+| `--url-file FILE` | `-f` | — | Text file with one URL per line (`#` = comment) |
+| `--local-audio FILE` | — | — | Process a local audio/video file instead of YouTube |
+| `--local-title TITLE` | — | filename | Custom output name when using `--local-audio` |
+
+> `--local-audio` cannot be combined with URL inputs.
+
+### YouTube Download
+
+| Option | Default | Description |
+|---|---|---|
+| `--cookies FILE` | — | Path to a Netscape `cookies.txt` exported while logged into YouTube |
+| `--cookies-from-browser BROWSER` | — | Read cookies from browser: `chrome`, `firefox`, `edge`, `brave`, etc. |
+| `--proxy URL` | — | Proxy for yt-dlp, e.g. `socks5://127.0.0.1:1080` |
+
+### Whisper Model
+
+| Option | Short | Default | Description |
+|---|---|---|---|
+| `--model MODEL` | `-m` | `medium` | Whisper model: `tiny`, `base`, `small`, `medium`, `large`, `large-v2`, `large-v3` |
+| `--source-lang LANG` | `-l` | `zh` | Source language hint. Use `zh` for Chinese. Use `auto` to let Whisper detect. |
+
+### Output
+
+| Option | Short | Default | Description |
+|---|---|---|---|
+| `--output-dir DIR` | `-o` | `./subtitles_output` | Folder for `.srt`, `.mp4`, and `.json` files |
+| `--download-video` | — | off | Also download the full MP4 video |
+| `--keep-audio` | — | off | Keep the extracted WAV audio after processing |
+| `--no-json` | — | off | Skip writing companion `.meta.json` files |
+
+### Processing
+
+| Option | Short | Default | Description |
+|---|---|---|---|
+| `--skip-existing` | — | off | Skip URLs that already have an `.en.srt` in the output dir |
+| `--log-file FILE` | — | — | Write full log to a file in addition to terminal output |
+| `--verbose` | `-v` | off | Enable debug logging (includes Whisper decode details) |
+| `--version` | — | — | Print version and exit |
+
+---
+
+## Common Workflows
+
+### Workflow A — Best quality subtitles
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --model large-v3 \
+  --cookies-from-browser chrome \
+  --output-dir ./subtitles \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+Use when accuracy matters and you have enough RAM/VRAM (~10 GB).
+
+### Workflow B — Subtitles + video for offline viewing
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --download-video \
+  --cookies-from-browser chrome \
+  --model medium \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+Then open the `.mp4` in VLC and load the `.en.srt` file (see [How to Watch](#how-to-watch-with-subtitles)).
+
+### Workflow C — Large batch with resume support
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --url-file urls.txt \
+  --skip-existing \
+  --cookies-from-browser chrome \
+  --log-file batch.log \
+  --model medium
+```
+
+If the job stops halfway, re-run the same command — already-finished videos are skipped.
+
+### Workflow D — Local file only (no internet)
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --local-audio downloaded_video.mp4 \
+  --local-title My_Chinese_Lesson \
+  --model medium \
+  --output-dir ./subtitles
+```
+
+### Workflow E — Cantonese or mixed Chinese
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --source-lang zh \
+  --model medium \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+Whisper handles Mandarin and Cantonese under the `zh` language code.
+
+---
+
+## YouTube Login / Bot Check Fix
+
+If you see:
+
+```
+Sign in to confirm you're not a bot
+```
+
+YouTube is blocking anonymous downloads from your IP. This is common on VPNs, cloud servers, and some home networks. **Fix it by passing browser cookies.**
+
+### Running on a VPS / cloud server (your case)
+
+On a VPS like `hostasia-vps`, **`--cookies-from-browser chrome` will NOT work** — there is no browser logged into YouTube on the server.
+
+You must **export cookies on your PC** and **upload them to the VPS**:
+
+**Step 1 — On your PC (Windows/Mac/Linux with a browser):**
+
+1. Install the browser extension **[Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc)**
+2. Open Chrome/Firefox and **log into YouTube**
+3. Go to `https://www.youtube.com` (homepage)
+4. Click the extension icon → **Export** → save as `cookies.txt`
+
+**Step 2 — Upload cookies.txt to your VPS:**
+
+```bash
+# Run this on your PC (replace with your VPS IP/hostname)
+scp cookies.txt root@YOUR_VPS_IP:~/Desktop/video-sub-genrator/cookies.txt
+```
+
+**Step 3 — Run the script on the VPS with cookies:**
+
+```bash
+cd ~/Desktop/video-sub-genrator
+source .venv/bin/activate
+
+python chinese_video_subtitle_generator.py \
+  --cookies cookies.txt \
+  --download-video \
+  --model medium \
+  "https://www.youtube.com/watch?v=2KH0Cba5IVw"
+```
+
+> Cookies expire after a few hours/days. If downloads fail again, re-export fresh cookies from your PC.
+
+**Alternative for VPS — download locally, process on server:**
+
+```bash
+# On your PC — download the video
+yt-dlp -o video.mp4 "https://www.youtube.com/watch?v=2KH0Cba5IVw"
+
+# Upload to VPS
+scp video.mp4 root@YOUR_VPS_IP:~/Desktop/video-sub-genrator/
+
+# On VPS — generate subtitles from local file (no YouTube needed)
+python chinese_video_subtitle_generator.py \
+  --local-audio video.mp4 \
+  --local-title My_Video \
+  --model medium
 ```
 
 ---
 
-## 🔧 Whisper Model Comparison
+### Method 1 — Read cookies from browser (local PC only)
 
-| Model | Size | RAM | Speed (CPU) | Accuracy |
-|---|---|---|---|---|
-| `tiny` | 39 MB | ~1 GB | Very fast | Low |
-| `base` | 74 MB | ~1 GB | Fast | Moderate |
-| `small` | 244 MB | ~2 GB | Medium | Good |
-| **`medium`** ✅ | 769 MB | ~5 GB | Slow | **Great** |
-| `large-v2` | 1.5 GB | ~10 GB | Very slow | Excellent |
-| `large-v3` | 1.5 GB | ~10 GB | Very slow | **Best** |
+Make sure you are **logged into YouTube** in your browser, then:
 
-> **For Chinese content, `medium` is the sweet spot.** Use `large-v3` if you have a GPU.
+```bash
+python chinese_video_subtitle_generator.py \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+Supported browsers: `chrome`, `firefox`, `edge`, `brave`, `chromium`, `opera`, `safari`.
+
+**Windows tip:** Close Chrome completely before running if you get a cookie database lock error.
+
+### Method 2 — Export cookies.txt manually
+
+1. Install the browser extension **[Get cookies.txt LOCALLY](https://chromewebstore.google.com/detail/get-cookiestxt-locally/cclelndahbckbenkjhflpdbgdldlbecc)** (Chrome/Firefox)
+2. Log into **YouTube** in your browser
+3. Go to `https://www.youtube.com`
+4. Click the extension → **Export** → save as `cookies.txt`
+5. Run:
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --cookies cookies.txt \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+> **Important:** Export cookies while on the YouTube homepage. Cookies expire quickly — re-export if downloads start failing again.
+
+### Method 3 — PO Token server (optional, advanced)
+
+For stubborn bot checks, run the [bgutil PO Token provider](https://github.com/Brainicism/bgutil-ytdlp-pot-provider):
+
+```bash
+docker run -d -p 4416:4416 brainicism/bgutil-ytdlp-pot-provider
+```
+
+Then run the script normally (with cookies if still needed):
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
 
 ---
 
-## 📁 Output Files
+## Whisper Model Guide
 
-For a video titled *"学中文 - Learn Chinese"*, running the script produces:
+| Model | Size | RAM needed | Speed (CPU) | Accuracy | Recommended for |
+|---|---|---|---|---|---|
+| `tiny` | 39 MB | ~1 GB | Very fast | Low | Quick tests only |
+| `base` | 74 MB | ~1 GB | Fast | Moderate | Low-resource machines |
+| `small` | 244 MB | ~2 GB | Medium | Good | Faster production runs |
+| **`medium`** ✅ | 769 MB | ~5 GB | Slow | **Great** | **Default — best balance** |
+| `large-v2` | 1.5 GB | ~10 GB | Very slow | Excellent | High accuracy |
+| `large-v3` | 1.5 GB | ~10 GB | Very slow | **Best** | Best quality (use with GPU) |
+
+**Recommendation for Chinese content:**
+
+- Everyday use → `--model medium`
+- Best accuracy → `--model large-v3` (ideally with GPU)
+- Quick test → `--model tiny` or `--model small`
+
+---
+
+## GPU Acceleration (Optional)
+
+Whisper automatically uses NVIDIA CUDA if available. No extra flags needed.
+
+To install the GPU version of PyTorch:
+
+```bash
+pip uninstall torch -y
+pip install torch --index-url https://download.pytorch.org/whl/cu121
+```
+
+Replace `cu121` with your CUDA version if different. Check [PyTorch install guide](https://pytorch.org/get-started/locally/) for details.
+
+When GPU is detected, the script prints:
+
+```
+GPU detected: NVIDIA GeForce RTX ... — using CUDA
+```
+
+---
+
+## Output Files
+
+For a video titled *"学中文 - Learn Chinese"*, running with default settings produces:
 
 ```
 subtitles_output/
-├── 学中文_-_Learn_Chinese.en.srt        ← The subtitle file (open in VLC!)
-└── 学中文_-_Learn_Chinese.meta.json     ← Video metadata (optional)
+├── 学中文_-_Learn_Chinese.en.srt       ← Subtitle file (open in VLC)
+└── 学中文_-_Learn_Chinese.meta.json    ← Video metadata + stats
+```
+
+With `--download-video`:
+
+```
+subtitles_output/
+├── 学中文_-_Learn_Chinese.en.srt
+├── 学中文_-_Learn_Chinese.meta.json
+└── 学中文_-_Learn_Chinese.mp4          ← Full video
+```
+
+With `--keep-audio`:
+
+```
+subtitles_output/
+├── 学中文_-_Learn_Chinese.en.srt
+├── 学中文_-_Learn_Chinese.meta.json
+└── 学中文_-_Learn_Chinese.wav          ← Extracted audio
 ```
 
 ### Sample SRT output
 
-```
+```srt
 1
 00:00:01,240 --> 00:00:04,820
 Welcome to today's lesson on learning Mandarin Chinese.
@@ -147,81 +527,105 @@ Today we will focus on tones and pronunciation basics.
 Let's start with the four tones used in standard Mandarin.
 ```
 
+### Metadata JSON (`.meta.json`)
+
+Contains video title, URL, upload info, and subtitle statistics (block count, average duration). Useful for automation pipelines.
+
 ---
 
-## 🎬 How to Watch with Subtitles
+## How to Watch with Subtitles
 
-### VLC Media Player (Recommended)
-1. Open your video in VLC.
+### VLC Media Player (recommended)
+
+1. Open the downloaded `.mp4` in VLC (or stream the YouTube video separately)
 2. Go to **Subtitle → Add Subtitle File…**
-3. Select the `.en.srt` file.
-4. Enjoy Chinese video with English subtitles! 🎉
+3. Select the `.en.srt` file from `subtitles_output/`
+4. Subtitles appear automatically
+
+**Tip:** Rename the `.srt` to match the video filename exactly and place both in the same folder — VLC loads them automatically.
 
 ### Other players
-- **MPC-HC** / **MPC-BE**: Drag the `.srt` onto the video window.
-- **mpv**: Place the `.srt` in the same folder as the video with the same filename.
-- **PotPlayer**: Drag and drop the `.srt` while playing.
+
+| Player | How to load subtitles |
+|---|---|
+| **mpv** | Place `.srt` next to video with the same name, or drag `.srt` onto window |
+| **MPC-HC / MPC-BE** | Drag `.srt` onto the video window |
+| **PotPlayer** | Drag and drop `.srt` while playing |
+| **Windows Media Player** | Right-click → **Lyrics, captions, and subtitles → On** if named correctly |
 
 ---
 
-## 🛠 How It Works (Pipeline)
+## How It Works (Pipeline)
 
 ```
-YouTube URL
+YouTube URL  (or local audio/video file)
     │
     ▼  [yt-dlp]
 Best-quality audio stream (WAV)
     │
     ▼  [FFmpeg]
-Normalised 16-kHz mono WAV (Whisper's preferred format)
+Normalised 16-kHz mono WAV
     │
     ▼  [OpenAI Whisper — task="translate"]
-Segment list: {start, end, english_text}
+Chinese speech → English text with timestamps
     │
     ▼  [Post-processor]
-  • Filter empty segments
-  • Merge ultra-short segments (< 0.5s)
+  • Remove empty segments
+  • Merge ultra-short segments (< 0.5 s)
   • Fix overlapping timestamps
   • Clean Whisper artefacts
-  • Word-wrap long lines
+  • Word-wrap long lines (max 80 chars, 2 lines)
     │
     ▼  [SRT Writer]
 Professional .srt file (UTF-8 with BOM)
     │
     ▼
- 🎉 Done!
+Done — open in any media player
 ```
 
 ---
 
-## ⚠️ Troubleshooting
+## Troubleshooting
 
 | Problem | Solution |
 |---|---|
-| `ffmpeg not found` | Install FFmpeg and ensure it's on your system PATH |
-| `yt-dlp` fails / 403 error | Update yt-dlp: `pip install -U yt-dlp` |
-| Very slow transcription | Use a smaller model (`--model small`) or enable GPU |
-| Wrong language detected | Force Chinese: `--source-lang zh` |
-| Out of memory | Use smaller model (`--model base` or `--model small`) |
-| Subtitles are out of sync | Try `--model medium` or `--model large-v3` for better timing |
+| `ffmpeg not found` | Install FFmpeg and ensure it is on your PATH. Run `ffmpeg -version` to verify. |
+| `yt-dlp` fails / 403 error | Update: `pip install -U yt-dlp`. Then add `--cookies-from-browser chrome`. |
+| **Sign in to confirm you're not a bot** | Pass cookies: `--cookies-from-browser chrome` or `--cookies cookies.txt`. See [YouTube Login / Bot Check Fix](#youtube-login--bot-check-fix). |
+| Cookie database locked (Windows) | Close all browser windows completely, then retry. |
+| Cookies expire quickly | Re-export `cookies.txt` from YouTube homepage while logged in. |
+| Very slow transcription | Use `--model small` or enable GPU. CPU with `medium` can take several minutes per video. |
+| Out of memory | Switch to `--model base` or `--model small`. Close other applications. |
+| Wrong language detected | Force Chinese: `--source-lang zh`. Or use `--source-lang auto` to auto-detect. |
+| Subtitles out of sync | Use `--model medium` or `--model large-v3` for better timestamp accuracy. |
+| Empty / no subtitles | Video may have no speech, or audio is too quiet. Check with `--verbose`. |
+| Test without YouTube | Use `--local-audio /path/to/file.mp3` on a file you already have. |
+| `No module named whisper` | Run `pip install -r requirements_srt_generator.txt` inside your activated venv. |
+
+### Getting help
+
+Run with `--verbose` and `--log-file debug.log` to capture full output:
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --verbose \
+  --log-file debug.log \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+Share `debug.log` when reporting issues.
 
 ---
 
-## 📋 Requirements Summary
-
-- **Python** 3.8 or newer
-- **FFmpeg** (system binary)
-- **pip packages**: `yt-dlp`, `openai-whisper`, `torch`, `tqdm`, `colorama`
-
----
-
-## 📜 License
+## License
 
 This script is open-source. The underlying tools:
+
 - **yt-dlp** — Unlicense / Public Domain
 - **OpenAI Whisper** — MIT License
 - **FFmpeg** — LGPL / GPL
 
 ---
 
-*Generated by Arena.ai Agent Mode — Chinese SRT Generator v2.0.0*
+*Chinese SRT Generator v2.0.0*

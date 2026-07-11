@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+*.egg
+
+# Virtual environment
+.venv/
+venv/
+env/
+
+# Generated subtitles and metadata
+subtitles_output/
+
+# Downloaded / local media (large files)
+videos/
+*.mp4
+*.mkv
+*.avi
+*.webm
+*.wav
+*.mp3
+*.m4a
+
+# Test artifacts
+test_data/
+
+# YouTube cookies (sensitive — never commit)
+cookies.txt
+*.cookies
+
+# Logs
+*.log
+/tmp/
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Whisper model cache (stored in ~/.cache/whisper by default)
+# Local temp files
+*.tmp
+srt_gen_*/
