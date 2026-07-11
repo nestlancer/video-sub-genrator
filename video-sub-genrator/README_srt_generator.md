@@ -13,6 +13,7 @@ A Python 3 script that downloads Chinese YouTube videos, transcribes the speech 
 - [Requirements](#requirements)
 - [Installation](#installation)
 - [Quick Start](#quick-start)
+- [Recommended Commands (Resource Limits)](#recommended-commands-resource-limits)
 - [Step-by-Step Usage Guide](#step-by-step-usage-guide)
 - [All Command-Line Options](#all-command-line-options)
 - [Common Workflows](#common-workflows)
@@ -133,13 +134,118 @@ You should see `chinese_video_subtitle_generator 2.0.0` and FFmpeg version info.
 source .venv/bin/activate
 
 # Generate English subtitles for one YouTube video
+# (balanced resource mode is ON by default — other apps stay responsive)
 python chinese_video_subtitle_generator.py \
+  --cookies-from-browser chrome \
   "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
 ```
 
 **Output:** `./subtitles_output/Video_Title.en.srt`
 
 If YouTube shows a bot/login error, see [YouTube Login / Bot Check Fix](#youtube-login--bot-check-fix).
+
+For local files or fine-grained resource control, see [Recommended Commands](#recommended-commands-resource-limits).
+
+---
+
+## Recommended Commands (Resource Limits)
+
+Whisper and PyTorch can use **all CPU cores and GPU memory** if left unchecked, which may freeze browsers and other apps. The script now caps resources automatically.
+
+**Default mode is `balanced`** — you do not need extra flags for everyday use. On startup the script prints the active limits (CPU threads, core pinning, nice level, GPU VRAM cap).
+
+### Recommended — default (multitasking on your PC)
+
+Use this when you want subtitles generated **while still using Chrome, VS Code, etc.**
+
+```bash
+source .venv/bin/activate
+
+# YouTube video
+python chinese_video_subtitle_generator.py \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+
+# Local video/audio file
+python chinese_video_subtitle_generator.py \
+  --local-audio /path/to/my_video.mp4 \
+  --local-title My_Video
+```
+
+What `balanced` does (automatic):
+
+| Limit | Typical value | Purpose |
+|---|---|---|
+| CPU threads | Half your cores (max 4) | Caps PyTorch / BLAS / Numba |
+| CPU core pinning | First N cores only | Leaves other cores for OS & apps |
+| Process priority | `nice +10` | Lower priority vs other programs |
+| GPU VRAM cap | 75% | Leaves VRAM for desktop / GPU apps |
+| FFmpeg threads | Matches CPU limit | Lighter audio conversion |
+
+### Recommended — gentlest (keep machine fully responsive)
+
+Use when you are **actively working** and want almost zero impact on the rest of the system.
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --resource-mode background \
+  --local-audio /path/to/my_video.mp4
+```
+
+Or for YouTube:
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --resource-mode background \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+### Recommended — max speed (nothing else important running)
+
+Use when the machine is **dedicated to this job** and you want the fastest transcription.
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --resource-mode full \
+  --cookies-from-browser chrome \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+### Recommended — leave GPU completely free
+
+Use CPU-only Whisper so **games, video editors, or other GPU apps** are unaffected.
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --device cpu \
+  --local-audio /path/to/my_video.mp4
+```
+
+Slower than GPU, but the graphics card stays 100% available to other software.
+
+### Recommended — manual fine-tuning
+
+Override individual limits when you know your hardware:
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --cpu-threads 2 \
+  --cpu-cores 2 \
+  --nice 15 \
+  --gpu-memory-fraction 0.5 \
+  --local-audio /path/to/my_video.mp4
+```
+
+| Flag | Description |
+|---|---|
+| `--resource-mode {balanced,background,full}` | Preset bundle (default: `balanced`) |
+| `--cpu-threads N` | Max threads for PyTorch / BLAS / Numba (`0` = auto) |
+| `--ffmpeg-threads N` | FFmpeg encoder threads (`0` = match CPU threads) |
+| `--cpu-cores N` | Pin process to first N CPU cores (`0` = auto) |
+| `--nice N` | Lower CPU priority `0–19` (higher = gentler) |
+| `--gpu-memory-fraction F` | Cap GPU VRAM `0.1–1.0` |
+| `--device {auto,cuda,cpu}` | Whisper device (`auto` uses GPU if available) |
 
 ---
 
@@ -267,6 +373,20 @@ Run `python chinese_video_subtitle_generator.py --help` for the full list.
 | `--verbose` | `-v` | off | Enable debug logging (includes Whisper decode details) |
 | `--version` | — | — | Print version and exit |
 
+### Resource limits (prevent system freeze)
+
+| Option | Default | Description |
+|---|---|---|
+| `--resource-mode MODE` | `balanced` | Preset: `balanced` (default), `background` (gentlest), or `full` (max speed) |
+| `--cpu-threads N` | auto | Max CPU threads for PyTorch / BLAS / Numba (`0` = from mode) |
+| `--ffmpeg-threads N` | auto | FFmpeg encoder threads (`0` = match CPU threads) |
+| `--cpu-cores N` | auto | Pin process to first N CPU cores (`0` = from mode) |
+| `--nice N` | auto | Process nice level `0–19` (higher = lower CPU priority) |
+| `--gpu-memory-fraction F` | auto | Cap GPU VRAM `0.1–1.0` (from mode if omitted) |
+| `--device {auto,cuda,cpu}` | `auto` | Whisper device; `cpu` leaves GPU free for other apps |
+
+See [Recommended Commands](#recommended-commands-resource-limits) for copy-paste examples.
+
 ---
 
 ## Common Workflows
@@ -318,7 +438,30 @@ python chinese_video_subtitle_generator.py \
   --output-dir ./subtitles
 ```
 
-### Workflow E — Cantonese or mixed Chinese
+### Workflow E — Multitasking (recommended while using other apps)
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --resource-mode balanced \
+  --cookies-from-browser chrome \
+  --model medium \
+  "https://www.youtube.com/watch?v=YOUR_VIDEO_ID"
+```
+
+Default mode — caps CPU/GPU so browsers and IDE stay smooth. Same as omitting `--resource-mode`.
+
+### Workflow F — Background / low impact
+
+```bash
+python chinese_video_subtitle_generator.py \
+  --resource-mode background \
+  --local-audio downloaded_video.mp4 \
+  --model medium
+```
+
+Gentlest preset — use when you need the machine fully responsive during transcription.
+
+### Workflow G — Cantonese or mixed Chinese
 
 ```bash
 python chinese_video_subtitle_generator.py \
@@ -595,7 +738,8 @@ Done — open in any media player
 | Cookie database locked (Windows) | Close all browser windows completely, then retry. |
 | Cookies expire quickly | Re-export `cookies.txt` from YouTube homepage while logged in. |
 | Very slow transcription | Use `--model small` or enable GPU. CPU with `medium` can take several minutes per video. |
-| Out of memory | Switch to `--model base` or `--model small`. Close other applications. |
+| **PC lags / other apps freeze** | Use default `--resource-mode balanced`, or `--resource-mode background`. For zero GPU impact add `--device cpu`. See [Recommended Commands](#recommended-commands-resource-limits). |
+| Out of memory | Switch to `--model base` or `--model small`. Close other applications. Lower `--gpu-memory-fraction` (e.g. `0.5`). |
 | Wrong language detected | Force Chinese: `--source-lang zh`. Or use `--source-lang auto` to auto-detect. |
 | Subtitles out of sync | Use `--model medium` or `--model large-v3` for better timestamp accuracy. |
 | Empty / no subtitles | Video may have no speech, or audio is too quiet. Check with `--verbose`. |

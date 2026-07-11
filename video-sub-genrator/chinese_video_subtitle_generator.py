@@ -232,6 +232,7 @@ class YtdlpConfig:
     cookies             : Optional[str] = None   # path to cookies.txt
     cookies_from_browser: Optional[str] = None   # e.g. chrome, firefox
     proxy               : Optional[str] = None   # e.g. socks5://127.0.0.1:1080
+    concurrent_fragments: int = 2                # lower = less CPU/network spike
 
     def base_opts(self, extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Build common yt-dlp options with anti-bot mitigations."""
@@ -246,6 +247,7 @@ class YtdlpConfig:
             },
             "retries"         : 3,
             "fragment_retries": 3,
+            "concurrent_fragment_downloads": max(1, self.concurrent_fragments),
         }
 
         node = shutil.which("node")
@@ -268,6 +270,195 @@ class YtdlpConfig:
         """Parse 'chrome' or 'firefox:default' into yt-dlp cookiesfrombrowser tuple."""
         parts = [p.strip() for p in spec.split(":") if p.strip()]
         return tuple(parts) if parts else (spec,)
+
+
+# =============================================================================
+#  RESOURCE LIMITS  (keep the machine responsive for other apps)
+# =============================================================================
+
+RESOURCE_MODES = ("balanced", "background", "full")
+DEVICE_CHOICES = ("auto", "cuda", "cpu")
+
+
+@dataclass
+class ResourceConfig:
+    """
+    Caps CPU, GPU, and process priority so Whisper does not monopolise the machine.
+
+    Defaults (balanced mode) leave roughly half the CPU cores and VRAM free for
+    desktop apps, browsers, and other work.
+    """
+    mode                 : str   = "balanced"
+    cpu_threads          : int   = 0      # 0 = resolved from mode at apply time
+    ffmpeg_threads       : int   = 0
+    cpu_affinity_cores   : int   = 0      # 0 = no affinity pin; else max cores to use
+    nice_level           : int   = 10     # higher = lower priority (Linux/macOS)
+    gpu_memory_fraction  : float = 0.75   # cap VRAM; 1.0 = no cap
+    device               : str   = "auto" # auto | cuda | cpu
+    ytdlp_fragments      : int   = 2      # concurrent yt-dlp fragment downloads
+
+    def resolved_cpu_threads(self) -> int:
+        if self.cpu_threads > 0:
+            return self.cpu_threads
+        total = os.cpu_count() or 4
+        if self.mode == "full":
+            return total
+        if self.mode == "background":
+            return max(1, min(2, total // 4))
+        return max(1, min(4, total // 2))
+
+    def resolved_ffmpeg_threads(self) -> int:
+        if self.ffmpeg_threads > 0:
+            return self.ffmpeg_threads
+        return self.resolved_cpu_threads()
+
+    def resolved_cpu_affinity(self) -> int:
+        if self.cpu_affinity_cores > 0:
+            return self.cpu_affinity_cores
+        total = os.cpu_count() or 4
+        if self.mode == "full":
+            return 0
+        if self.mode == "background":
+            return max(1, min(2, total // 4))
+        return max(1, min(4, total // 2))
+
+    def resolved_gpu_fraction(self) -> Optional[float]:
+        if self.device == "cpu":
+            return None
+        if self.mode == "full" and self.gpu_memory_fraction >= 1.0:
+            return None
+        return self.gpu_memory_fraction
+
+
+def build_resource_config(
+    mode                : str   = "balanced",
+    cpu_threads         : int   = 0,
+    ffmpeg_threads      : int   = 0,
+    cpu_affinity_cores  : int   = 0,
+    nice_level          : Optional[int] = None,
+    gpu_memory_fraction : Optional[float] = None,
+    device              : str   = "auto",
+) -> ResourceConfig:
+    """Build ResourceConfig from CLI args, applying mode presets first."""
+    mode = mode if mode in RESOURCE_MODES else "balanced"
+    device = device if device in DEVICE_CHOICES else "auto"
+
+    presets = {
+        "balanced":   {"nice_level": 10, "gpu_memory_fraction": 0.75, "ytdlp_fragments": 2},
+        "background": {"nice_level": 19, "gpu_memory_fraction": 0.50, "ytdlp_fragments": 1},
+        "full":       {"nice_level": 0,  "gpu_memory_fraction": 1.0,  "ytdlp_fragments": 4},
+    }
+    preset = presets[mode]
+
+    return ResourceConfig(
+        mode                = mode,
+        cpu_threads         = cpu_threads,
+        ffmpeg_threads      = ffmpeg_threads,
+        cpu_affinity_cores  = cpu_affinity_cores,
+        nice_level          = nice_level if nice_level is not None else preset["nice_level"],
+        gpu_memory_fraction = (
+            gpu_memory_fraction if gpu_memory_fraction is not None else preset["gpu_memory_fraction"]
+        ),
+        device              = device,
+        ytdlp_fragments     = preset["ytdlp_fragments"],
+    )
+
+
+def apply_resource_limits(config: ResourceConfig) -> Dict[str, Any]:
+    """
+    Apply thread caps, CPU affinity, process priority, and GPU VRAM limits.
+    Call once at startup before loading Whisper.
+    """
+    threads = config.resolved_cpu_threads()
+    ffmpeg_threads = config.resolved_ffmpeg_threads()
+    affinity = config.resolved_cpu_affinity()
+    applied: Dict[str, Any] = {
+        "mode"           : config.mode,
+        "cpu_threads"    : threads,
+        "ffmpeg_threads" : ffmpeg_threads,
+        "device"         : config.device,
+    }
+
+    thread_env = {
+        "OMP_NUM_THREADS"       : str(threads),
+        "MKL_NUM_THREADS"       : str(threads),
+        "OPENBLAS_NUM_THREADS"    : str(threads),
+        "NUMEXPR_NUM_THREADS"     : str(threads),
+        "VECLIB_MAXIMUM_THREADS"  : str(threads),
+        "NUMBA_NUM_THREADS"       : str(threads),
+    }
+    for key, value in thread_env.items():
+        os.environ[key] = value
+    applied["thread_env"] = thread_env
+
+    if TORCH_AVAILABLE:
+        torch.set_num_threads(threads)
+        torch.set_num_interop_threads(max(1, threads // 2))
+        if hasattr(torch.backends, "cudnn"):
+            torch.backends.cudnn.benchmark = False
+
+        gpu_frac = config.resolved_gpu_fraction()
+        if gpu_frac is not None and torch.cuda.is_available():
+            try:
+                torch.cuda.set_per_process_memory_fraction(gpu_frac, device=0)
+                applied["gpu_memory_fraction"] = gpu_frac
+            except Exception as exc:
+                log.debug(f"  Could not set GPU memory fraction: {exc}")
+
+    if affinity > 0 and hasattr(os, "sched_getaffinity") and hasattr(os, "sched_setaffinity"):
+        try:
+            available = sorted(os.sched_getaffinity(0))
+            if affinity < len(available):
+                pinned = set(available[:affinity])
+                os.sched_setaffinity(0, pinned)
+                applied["cpu_affinity"] = sorted(pinned)
+        except OSError as exc:
+            log.debug(f"  Could not set CPU affinity: {exc}")
+
+    if config.nice_level > 0:
+        try:
+            os.nice(config.nice_level)
+            applied["nice_level"] = config.nice_level
+        except (OSError, AttributeError) as exc:
+            log.debug(f"  Could not lower process priority: {exc}")
+
+    return applied
+
+
+def log_resource_limits(config: ResourceConfig, applied: Dict[str, Any]) -> None:
+    """Print active resource limits so the user knows the machine stays responsive."""
+    log.info(_c("  🛡  Resource limits (other apps stay responsive):", Fore.CYAN if COLOR else ""))
+    log.info(f"       Mode          : {config.mode}")
+    log.info(f"       CPU threads   : {applied['cpu_threads']}  (PyTorch / BLAS / Numba)")
+    log.info(f"       FFmpeg threads: {applied['ffmpeg_threads']}")
+    if "cpu_affinity" in applied:
+        cores = applied["cpu_affinity"]
+        log.info(f"       CPU cores     : {cores}  (pinned — rest free for other apps)")
+    if config.nice_level > 0 and "nice_level" in applied:
+        log.info(f"       Process nice  : +{config.nice_level}  (lower CPU priority)")
+    if "gpu_memory_fraction" in applied:
+        pct = int(applied["gpu_memory_fraction"] * 100)
+        log.info(f"       GPU VRAM cap  : {pct}%  (rest available to desktop/GPU apps)")
+    if config.device == "cpu":
+        log.info("       GPU           : disabled (--device cpu)")
+    log.info(
+        "       Tip: use --resource-mode full for max speed, "
+        "--resource-mode background when multitasking"
+    )
+
+
+def resolve_whisper_device(config: ResourceConfig) -> str:
+    """Pick Whisper device respecting --device and hardware availability."""
+    if config.device == "cpu":
+        return "cpu"
+    if config.device == "cuda":
+        if TORCH_AVAILABLE and torch.cuda.is_available():
+            return "cuda"
+        log.warning("  ⚠️  --device cuda requested but no GPU found — falling back to CPU")
+        return "cpu"
+    if TORCH_AVAILABLE and torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
 
 
 # =============================================================================
@@ -556,7 +747,11 @@ def download_video(
 #  STEP 2 – AUDIO NORMALISATION  (FFmpeg)
 # =============================================================================
 
-def normalise_audio(input_path: Path, output_dir: Path) -> Path:
+def normalise_audio(
+    input_path     : Path,
+    output_dir     : Path,
+    ffmpeg_threads : int = 2,
+) -> Path:
     """
     Re-encode audio to 16-kHz mono PCM WAV (Whisper's preferred format).
     If the file is already a 16-kHz mono WAV, a lightweight passthrough is done.
@@ -566,6 +761,7 @@ def normalise_audio(input_path: Path, output_dir: Path) -> Path:
 
     cmd = [
         "ffmpeg", "-y",
+        "-threads", str(max(1, ffmpeg_threads)),
         "-i", str(input_path),
         "-ar", str(AUDIO_SAMPLE_RATE),
         "-ac", str(AUDIO_CHANNELS),
@@ -593,29 +789,36 @@ def normalise_audio(input_path: Path, output_dir: Path) -> Path:
 #  STEP 3 – WHISPER TRANSCRIPTION / TRANSLATION
 # =============================================================================
 
-def load_whisper_model(model_name: str) -> Any:
+def load_whisper_model(model_name: str, resource_config: ResourceConfig) -> Any:
     """
     Load the Whisper model onto GPU (if available) or CPU.
     Returns the loaded model object.
     """
     import whisper
 
-    device = "cpu"
-    if TORCH_AVAILABLE:
-        if torch.cuda.is_available():
-            device = "cuda"
-            gpu_name = torch.cuda.get_device_name(0)
-            vram_gb  = torch.cuda.get_device_properties(0).total_memory / 1e9
-            log.info(_c(f"  🚀  GPU detected: {gpu_name} ({vram_gb:.1f} GB VRAM) — using CUDA", Fore.GREEN if COLOR else ""))
-        else:
-            log.info("  💻  No GPU detected — running on CPU (this will be slower)")
-    else:
-        log.info("  💻  PyTorch not available — running on CPU")
+    device = resolve_whisper_device(resource_config)
+    if device == "cuda" and TORCH_AVAILABLE:
+        gpu_name = torch.cuda.get_device_name(0)
+        vram_gb  = torch.cuda.get_device_properties(0).total_memory / 1e9
+        log.info(_c(f"  🚀  GPU detected: {gpu_name} ({vram_gb:.1f} GB VRAM) — using CUDA", Fore.GREEN if COLOR else ""))
+        gpu_frac = resource_config.resolved_gpu_fraction()
+        if gpu_frac is not None:
+            log.info(f"       VRAM capped at {int(gpu_frac * 100)}% so other GPU apps stay responsive")
+    elif device == "cpu":
+        log.info("  💻  Using CPU for Whisper (slower but leaves GPU free for other apps)")
 
     log.info(f"  🤖  Loading Whisper model: '{model_name}' …")
     model = whisper.load_model(model_name, device=device)
     log.info(_c(f"  ✅  Whisper '{model_name}' loaded on {device.upper()}", Fore.GREEN if COLOR else ""))
     return model
+
+
+def _whisper_use_fp16() -> bool:
+    """Use fp16 only on GPUs with enough VRAM; 4 GB cards often produce NaN logits."""
+    if not (TORCH_AVAILABLE and torch.cuda.is_available()):
+        return False
+    vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+    return vram_gb >= 6.0
 
 
 def transcribe_and_translate(
@@ -634,13 +837,13 @@ def transcribe_and_translate(
     """
     import whisper
 
-    use_fp16 = (
-        TORCH_AVAILABLE
-        and torch.cuda.is_available()
-    )
+    use_fp16 = _whisper_use_fp16()
 
     log.info(f"  🔍  Starting Whisper transcription+translation …")
     lang_arg = None if source_lang == "auto" else source_lang
+    if TORCH_AVAILABLE and torch.cuda.is_available() and not use_fp16:
+        vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
+        log.info(f"       fp16 disabled ({vram_gb:.1f} GB VRAM — using fp32 for stability)")
     log.info(f"       task=translate | source_language={source_lang} | fp16={use_fp16}")
 
     t_start = time.time()
@@ -866,6 +1069,7 @@ def process_one_url(
     model          : Any,
     output_dir     : Path,
     ytdlp_cfg      : YtdlpConfig,
+    resource_config: ResourceConfig,
     source_lang    : str  = "zh",
     download_video : bool = False,
     keep_audio     : bool = False,
@@ -918,7 +1122,11 @@ def process_one_url(
             audio_raw = download_audio(url, tmp_dir, safe_title, ytdlp_cfg)
 
             # ── Normalise audio ───────────────────────────────────────────────
-            audio_norm = normalise_audio(audio_raw, tmp_dir)
+            audio_norm = normalise_audio(
+                audio_raw,
+                tmp_dir,
+                ffmpeg_threads=resource_config.resolved_ffmpeg_threads(),
+            )
 
             # ── Whisper transcribe+translate ──────────────────────────────────
             result = transcribe_and_translate(
@@ -983,6 +1191,7 @@ def process_local_audio(
     audio_path     : Path,
     model          : Any,
     output_dir     : Path,
+    resource_config: ResourceConfig,
     source_lang    : str  = "zh",
     title          : Optional[str] = None,
     verbose_whisper: bool = False,
@@ -1011,7 +1220,11 @@ def process_local_audio(
         tmp_dir  = Path(tempfile.mkdtemp(prefix="srt_gen_"))
 
         try:
-            audio_norm = normalise_audio(audio_path, tmp_dir)
+            audio_norm = normalise_audio(
+                audio_path,
+                tmp_dir,
+                ffmpeg_threads=resource_config.resolved_ffmpeg_threads(),
+            )
             result = transcribe_and_translate(
                 model       = model,
                 audio_path  = audio_norm,
@@ -1115,6 +1328,7 @@ def process_batch(
     model_name     : str,
     output_dir     : Path,
     ytdlp_cfg      : YtdlpConfig,
+    resource_config: ResourceConfig,
     source_lang    : str  = "zh",
     download_video : bool = False,
     keep_audio     : bool = False,
@@ -1151,7 +1365,7 @@ def process_batch(
         return results
 
     # Load model once (after YouTube pre-flight passes)
-    model = load_whisper_model(model_name)
+    model = load_whisper_model(model_name, resource_config)
 
     for i, url in enumerate(urls, 1):
         log.info(_c(f"\n[{i}/{len(urls)}]", Fore.MAGENTA if COLOR else ""))
@@ -1160,6 +1374,7 @@ def process_batch(
             model           = model,
             output_dir      = output_dir,
             ytdlp_cfg       = ytdlp_cfg,
+            resource_config = resource_config,
             source_lang     = source_lang,
             download_video  = download_video,
             keep_audio      = keep_audio,
@@ -1343,7 +1558,61 @@ def build_argument_parser() -> argparse.ArgumentParser:
         action  = "store_true",
         help    = "Enable verbose / debug logging (including Whisper decode).",
     )
-    proc.add_argument(
+
+    # Resource limits — keep other apps responsive while transcribing
+    res = parser.add_argument_group("Resource limits (prevent system freeze)")
+    res.add_argument(
+        "--resource-mode",
+        default = "balanced",
+        choices = RESOURCE_MODES,
+        help    = (
+            "How aggressively to use system resources (default: balanced). "
+            "'balanced' caps CPU/GPU so browsers and other apps stay smooth; "
+            "'background' is gentlest; 'full' uses all available resources."
+        ),
+    )
+    res.add_argument(
+        "--cpu-threads",
+        type    = int,
+        default = 0,
+        metavar = "N",
+        help    = "Max CPU threads for PyTorch/BLAS/Numba (0 = auto from --resource-mode).",
+    )
+    res.add_argument(
+        "--ffmpeg-threads",
+        type    = int,
+        default = 0,
+        metavar = "N",
+        help    = "FFmpeg encoder threads (0 = match --cpu-threads).",
+    )
+    res.add_argument(
+        "--cpu-cores",
+        type    = int,
+        default = 0,
+        metavar = "N",
+        help    = "Pin process to first N CPU cores (0 = auto; leaves other cores free).",
+    )
+    res.add_argument(
+        "--nice",
+        type    = int,
+        default = None,
+        metavar = "N",
+        help    = "Lower process CPU priority 1–19 (default: 10 balanced, 19 background, 0 full).",
+    )
+    res.add_argument(
+        "--gpu-memory-fraction",
+        type    = float,
+        default = None,
+        metavar = "F",
+        help    = "Cap GPU VRAM usage 0.1–1.0 (default: 0.75 balanced, 0.5 background, 1.0 full).",
+    )
+    res.add_argument(
+        "--device",
+        default = "auto",
+        choices = DEVICE_CHOICES,
+        help    = "Whisper device: auto (GPU if available), cuda, or cpu (leaves GPU free).",
+    )
+    res.add_argument(
         "--version",
         action  = "version",
         version = f"%(prog)s {__version__}",
@@ -1411,12 +1680,33 @@ def main() -> int:
         log.error(f"Cookies file not found: {args.cookies}")
         return 1
 
+    if args.gpu_memory_fraction is not None and not (0.1 <= args.gpu_memory_fraction <= 1.0):
+        log.error("--gpu-memory-fraction must be between 0.1 and 1.0")
+        return 1
+    if args.nice is not None and not (0 <= args.nice <= 19):
+        log.error("--nice must be between 0 and 19")
+        return 1
+
+    # ── Apply resource limits before loading Whisper ────────────────────────
+    resource_config = build_resource_config(
+        mode                = args.resource_mode,
+        cpu_threads         = args.cpu_threads,
+        ffmpeg_threads      = args.ffmpeg_threads,
+        cpu_affinity_cores  = args.cpu_cores,
+        nice_level          = args.nice,
+        gpu_memory_fraction = args.gpu_memory_fraction,
+        device              = args.device,
+    )
+    applied_limits = apply_resource_limits(resource_config)
+    log_resource_limits(resource_config, applied_limits)
+
     # ── Run batch ─────────────────────────────────────────────────────────────
     output_dir = Path(args.output_dir).resolve()
     ytdlp_cfg  = YtdlpConfig(
         cookies              = args.cookies,
         cookies_from_browser = args.cookies_from_browser,
         proxy                = args.proxy,
+        concurrent_fragments = resource_config.ytdlp_fragments,
     )
 
     try:
@@ -1428,12 +1718,13 @@ def main() -> int:
             log.info(f"  Mode         : local audio")
             log.info(f"  Whisper model: {args.model}")
             log.info(f"  Output dir   : {output_dir}")
-            model = load_whisper_model(args.model)
+            model = load_whisper_model(args.model, resource_config)
             results = [
                 process_local_audio(
                     audio_path      = local_path,
                     model           = model,
                     output_dir      = output_dir,
+                    resource_config = resource_config,
                     source_lang     = args.source_lang,
                     title           = args.local_title,
                     verbose_whisper = args.verbose,
@@ -1446,6 +1737,7 @@ def main() -> int:
                 model_name      = args.model,
                 output_dir      = output_dir,
                 ytdlp_cfg       = ytdlp_cfg,
+                resource_config = resource_config,
                 source_lang     = args.source_lang,
                 download_video  = args.download_video,
                 keep_audio      = args.keep_audio,
