@@ -1,0 +1,35 @@
+# ============================================================
+#  Requirements for: Chinese YouTube → English SRT Generator
+# ============================================================
+# Install with:  pip install -r requirements_srt_generator.txt
+
+# Core — YouTube downloader (actively maintained fork of youtube-dl)
+yt-dlp>=2024.1.0
+
+# Core — OpenAI Whisper (local AI speech-to-text + translation, FREE, no API key)
+openai-whisper>=20231117
+
+# Core — PyTorch (CPU build; for NVIDIA GPU support see note below)
+torch>=2.0.0
+
+# Optional — Pretty progress bars
+tqdm>=4.66.0
+
+# Optional — Coloured terminal output (Windows + Linux + macOS)
+colorama>=0.4.6
+
+# ──────────────────────────────────────────────────────────────
+# NOTE — NVIDIA GPU acceleration (optional but MUCH faster):
+#   Uninstall CPU torch first, then install the CUDA version:
+#
+#   pip uninstall torch -y
+#   pip install torch --index-url https://download.pytorch.org/whl/cu121
+#
+# ──────────────────────────────────────────────────────────────
+# NOTE — FFmpeg is a SYSTEM dependency (not a pip package).
+#   Install it via your OS package manager:
+#
+#   Ubuntu/Debian : sudo apt install ffmpeg
+#   macOS (Homebrew): brew install ffmpeg
+#   Windows : https://ffmpeg.org/download.html  (add to PATH)
+# ──────────────────────────────────────────────────────────────
